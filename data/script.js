@@ -1,10 +1,12 @@
 // =======================================================
-// COLE ESTE CÓDIGO COMPLETO NO SEU script.js
+// CAPSULECORP - DASHBOARD SCRIPT (WI-FI + OFFLINE SAFE)
 // =======================================================
 let websocket;
 const gateway = `ws://${window.location.hostname}/ws`;
-let currentLanguage = 'en';
+let currentLanguage = 'pt';
 let consumptionChart = null;
+let currentApActive = false;
+let currentStaConnected = false;
 
 const translations = {
     en: {
@@ -30,8 +32,24 @@ const translations = {
         confirm_reset: "Are you sure you want to reset the total volume?",
         btn_reset_history: "Reset Consumption History",
         confirm_reset_history: "Are you sure you want to permanently delete the consumption history? This action cannot be undone.",
-        wifi_config_title: "Configure Wi-Fi",
-        confirm_wifi_config: "This will disconnect the dashboard and start Wi-Fi setup mode. The ESP32 will create a network called 'Configurar-Bomba-WiFi'. Do you want to continue?",
+        wifi_modal_title: "Wi-Fi Configuration",
+        wifi_local_label: "Home Wi-Fi:",
+        wifi_ap_label: "Emergency Network:",
+        wifi_nearby_label: "Available networks",
+        wifi_btn_scan: "Scan networks",
+        wifi_scanning: "Scanning...",
+        wifi_scan_hint: "Click 'Scan networks' to list nearby Wi-Fi.",
+        wifi_none_found: "No networks found.",
+        wifi_ssid_label: "Network Name (SSID):",
+        wifi_pass_label: "Wi-Fi Password:",
+        wifi_btn_save: "Save & Connect",
+        wifi_btn_enable_ap: "Enable CapsuleCorp-AP",
+        wifi_btn_disable_ap: "Disable CapsuleCorp-AP",
+        wifi_connected: "Connected",
+        wifi_disconnected: "Disconnected",
+        wifi_ap_on: "Active",
+        wifi_ap_off: "Inactive",
+        chart_offline: "Chart unavailable without internet access (local AP mode).",
         label_logic_mode: "Automatic Logic:",
         logic_mode_0: "Combined (Flow & Pressure)",
         logic_mode_1: "Flow Only",
@@ -83,8 +101,24 @@ const translations = {
         confirm_reset: "Deseja realmente zerar o volume total?",
         btn_reset_history: "Zerar Histórico de Consumo",
         confirm_reset_history: "Tem certeza que deseja apagar permanentemente o histórico de consumo? Esta ação não pode ser desfeita.",
-        wifi_config_title: "Configurar Wi-Fi",
-        confirm_wifi_config: "Isso irá desconectar o painel e iniciar o modo de configuração Wi-Fi. O ESP32 criará uma rede chamada 'Configurar-Bomba-WiFi'. Deseja continuar?",
+        wifi_modal_title: "Configuração de Wi-Fi",
+        wifi_local_label: "Wi-Fi Local:",
+        wifi_ap_label: "Rede de Emergência:",
+        wifi_nearby_label: "Redes disponíveis",
+        wifi_btn_scan: "Buscar redes",
+        wifi_scanning: "Buscando...",
+        wifi_scan_hint: "Clique em \"Buscar redes\" para listar os Wi-Fi próximos.",
+        wifi_none_found: "Nenhuma rede encontrada.",
+        wifi_ssid_label: "Nome da Rede (SSID):",
+        wifi_pass_label: "Senha do Wi-Fi:",
+        wifi_btn_save: "Salvar e Conectar",
+        wifi_btn_enable_ap: "Ativar CapsuleCorp-AP",
+        wifi_btn_disable_ap: "Desativar CapsuleCorp-AP",
+        wifi_connected: "Conectado",
+        wifi_disconnected: "Desconectado",
+        wifi_ap_on: "Ativo",
+        wifi_ap_off: "Inativo",
+        chart_offline: "Gráfico indisponível sem acesso à internet (modo AP local).",
         label_logic_mode: "Lógica Automática:",
         logic_mode_0: "Combinada (Vazão e Pressão)",
         logic_mode_1: "Somente Vazão",
@@ -151,21 +185,17 @@ window.addEventListener('load', () => {
 
 const initWebSocket = function() {
     const statusEl = document.getElementById('connection-status');
-    console.log("Iniciando conexão WebSocket...");
-    
     websocket = new WebSocket(gateway);
-    
+
     websocket.onopen = () => {
-        console.log("WebSocket conectado com sucesso.");
         statusEl.classList.replace('disconnected', 'connected');
     };
 
     websocket.onclose = () => {
-        console.log("WebSocket desconectado. Tentando reconectar em 2s...");
         statusEl.classList.replace('connected', 'disconnected');
-        setTimeout(initWebSocket, 2000); 
+        setTimeout(initWebSocket, 2000);
     };
-    
+
     websocket.onerror = (error) => {
         console.error("Erro no WebSocket:", error);
     };
@@ -173,7 +203,6 @@ const initWebSocket = function() {
     websocket.onmessage = (event) => {
         const data = JSON.parse(event.data);
         if (data.event === 'reconnected') {
-            console.log('Recebido evento de reconexão do ESP32.');
             showReconnectNotification();
         } else {
             updateUI(data);
@@ -191,25 +220,180 @@ const sendCommand = (payload) => {
     }
 };
 
-const initButtons = function(){
+// --- MODAL DE CONFIGURAÇÃO WI-FI ---
+const showWifiFeedback = (msg, isError = false) => {
+    const el = document.getElementById('wifiFeedback');
+    el.innerText = msg;
+    el.className = 'wifi-feedback ' + (isError ? 'err' : 'ok');
+};
+
+const updateWifiModalStatus = (status) => {
+    const lang = translations[currentLanguage];
+    currentStaConnected = !!status.connected;
+    currentApActive = !!status.apActive;
+
+    const staText = currentStaConnected
+        ? `${status.ssid} (${status.ip} | ${status.rssi} dBm)`
+        : lang['wifi_disconnected'];
+    document.getElementById('wifiStatusText').innerText = staText;
+
+    const apText = currentApActive
+        ? `${status.apSsid} (${status.apIp})`
+        : lang['wifi_ap_off'];
+    document.getElementById('apStatusText').innerText = apText;
+
+    const toggleApBtn = document.getElementById('toggleApBtn');
+    toggleApBtn.innerText = currentApActive ? lang['wifi_btn_disable_ap'] : lang['wifi_btn_enable_ap'];
+    toggleApBtn.disabled = currentApActive && !currentStaConnected;
+
+    const ssidInput = document.getElementById('wifiSsidInput');
+    if (!ssidInput.value && status.savedSsid) {
+        ssidInput.value = status.savedSsid;
+    }
+};
+
+const refreshWifiStatus = async () => {
+    try {
+        const res = await fetch('/api/wifi/status');
+        if (!res.ok) return;
+        const status = await res.json();
+        updateWifiModalStatus(status);
+    } catch (e) {
+        console.error('Erro ao consultar status Wi-Fi:', e);
+    }
+};
+
+const scanWifiNetworks = async () => {
+    const lang = translations[currentLanguage];
+    const btn = document.getElementById('scanWifiBtn');
+    const list = document.getElementById('wifiNetworkList');
+    btn.disabled = true;
+    btn.innerText = lang['wifi_scanning'];
+    list.innerHTML = `<p class="wifi-empty">${lang['wifi_scanning']}</p>`;
+
+    const pollScan = async (attempt = 0) => {
+        try {
+            const res = await fetch('/api/wifi/scan');
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const data = await res.json();
+
+            if (data.status === 'scanning' && attempt < 15) {
+                setTimeout(() => pollScan(attempt + 1), 1000);
+                return;
+            }
+
+            btn.disabled = false;
+            btn.innerText = lang['wifi_btn_scan'];
+
+            if (!data.networks || data.networks.length === 0) {
+                list.innerHTML = `<p class="wifi-empty">${lang['wifi_none_found']}</p>`;
+                return;
+            }
+
+            list.innerHTML = '';
+            data.networks.forEach(net => {
+                const item = document.createElement('div');
+                item.className = 'wifi-network-item';
+                const lock = net.secure ? '🔒 ' : '🔓 ';
+                item.innerHTML = `<span>${lock}${net.ssid}</span><span class="wifi-rssi">${net.rssi} dBm</span>`;
+                item.addEventListener('click', () => {
+                    document.getElementById('wifiSsidInput').value = net.ssid;
+                    document.getElementById('wifiPassInput').focus();
+                });
+                list.appendChild(item);
+            });
+        } catch (err) {
+            btn.disabled = false;
+            btn.innerText = lang['wifi_btn_scan'];
+            list.innerHTML = `<p class="wifi-empty">Erro ao buscar redes.</p>`;
+        }
+    };
+
+    pollScan();
+};
+
+const saveWifiCredentials = async () => {
+    const ssid = document.getElementById('wifiSsidInput').value.trim();
+    const password = document.getElementById('wifiPassInput').value;
+    if (!ssid) {
+        showWifiFeedback('Informe o nome da rede (SSID).', true);
+        return;
+    }
+
+    try {
+        const res = await fetch('/api/wifi/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ssid, password })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+            showWifiFeedback(data.message || 'Salvo! Tentando conectar ao Wi-Fi...');
+            setTimeout(refreshWifiStatus, 4000);
+        } else {
+            showWifiFeedback(data.error || 'Erro ao salvar credenciais.', true);
+        }
+    } catch (err) {
+        showWifiFeedback('Falha de comunicação com o ESP32.', true);
+    }
+};
+
+const toggleFallbackAP = async () => {
+    const enable = !currentApActive;
+    try {
+        const res = await fetch('/api/wifi/ap', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enable })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+            showWifiFeedback(enable ? 'CapsuleCorp-AP ativado!' : 'CapsuleCorp-AP desativado.');
+            setTimeout(refreshWifiStatus, 800);
+        } else {
+            showWifiFeedback(data.error || 'Não foi possível alterar o AP.', true);
+        }
+    } catch (err) {
+        showWifiFeedback('Falha ao alterar o modo AP.', true);
+    }
+};
+
+const openWifiModal = () => {
+    document.getElementById('wifiModal').classList.remove('hidden');
+    document.getElementById('wifiFeedback').className = 'wifi-feedback hidden';
+    refreshWifiStatus();
+};
+
+const closeWifiModal = () => {
+    document.getElementById('wifiModal').classList.add('hidden');
+};
+
+const initButtons = function() {
     document.getElementById('toggleProtectionBtn').addEventListener('click', () => sendCommand({ action: 'toggleProtection' }));
     document.getElementById('toggleThemeBtn').addEventListener('click', toggleTheme);
     document.getElementById('toggleLangBtn').addEventListener('click', toggleLanguage);
-    document.getElementById('wifiConfigBtn').addEventListener('click', () => {
-        if (confirm(translations[currentLanguage]['confirm_wifi_config'])) {
-            if (sendCommand({ action: 'startConfigPortal' })) {
-                alert("O ESP32 irá reiniciar em modo de configuração. Você será desconectado.");
-            }
-        }
+
+    // Modal Wi-Fi
+    document.getElementById('wifiConfigBtn').addEventListener('click', openWifiModal);
+    document.getElementById('closeWifiModalBtn').addEventListener('click', closeWifiModal);
+    document.getElementById('wifiModal').addEventListener('click', (e) => {
+        if (e.target.id === 'wifiModal') closeWifiModal();
+    });
+    document.getElementById('scanWifiBtn').addEventListener('click', scanWifiNetworks);
+    document.getElementById('saveWifiBtn').addEventListener('click', saveWifiCredentials);
+    document.getElementById('toggleApBtn').addEventListener('click', toggleFallbackAP);
+    document.getElementById('togglePassVisBtn').addEventListener('click', () => {
+        const passInput = document.getElementById('wifiPassInput');
+        passInput.type = passInput.type === 'password' ? 'text' : 'password';
     });
 
-    document.getElementById('toggleModeBtn').addEventListener('click', () => sendCommand({action: 'toggleMode'}));
-    document.getElementById('manualControlBtn').addEventListener('click', () => sendCommand({action: 'manualControl'}));
+    document.getElementById('toggleModeBtn').addEventListener('click', () => sendCommand({ action: 'toggleMode' }));
+    document.getElementById('manualControlBtn').addEventListener('click', () => sendCommand({ action: 'manualControl' }));
 
     document.getElementById('saveThresholdBtn').addEventListener('click', (event) => {
         const input = document.getElementById('minPulsosInput');
         if (input.value) {
-            if (sendCommand({action: 'setThreshold', value: parseInt(input.value)})) {
+            if (sendCommand({ action: 'setThreshold', value: parseInt(input.value) })) {
                 showSaveFeedback(event.target);
                 input.value = '';
             }
@@ -217,15 +401,15 @@ const initButtons = function(){
     });
 
     document.getElementById('resetTotalBtn').addEventListener('click', () => {
-        if(confirm(translations[currentLanguage]['confirm_reset'])) {
-            sendCommand({action: 'resetTotal'});
+        if (confirm(translations[currentLanguage]['confirm_reset'])) {
+            sendCommand({ action: 'resetTotal' });
         }
     });
 
     document.getElementById('resetHistoryBtn').addEventListener('click', () => {
-        if(confirm(translations[currentLanguage]['confirm_reset_history'])) {
-            if(sendCommand({action: 'resetHistory'})) {
-               setTimeout(initChart, 500); 
+        if (confirm(translations[currentLanguage]['confirm_reset_history'])) {
+            if (sendCommand({ action: 'resetHistory' })) {
+                setTimeout(initChart, 500);
             }
         }
     });
@@ -243,7 +427,7 @@ const initButtons = function(){
         if (input.value && parseInt(input.value) > 0) {
             if (sendCommand({ action: 'setCooldownTime', value: parseInt(input.value) })) {
                 showSaveFeedback(event.target);
-                input.value = ''; 
+                input.value = '';
             }
         }
     });
@@ -258,7 +442,7 @@ const initButtons = function(){
         }
     });
 
-        document.getElementById('saveProtectionTimeBtn').addEventListener('click', (event) => {
+    document.getElementById('saveProtectionTimeBtn').addEventListener('click', (event) => {
         const input = document.getElementById('protectionTimeInput');
         if (input.value && parseInt(input.value) > 0) {
             if (sendCommand({ action: 'setProtectionTime', value: parseInt(input.value) })) {
@@ -286,9 +470,11 @@ const updateUI = function(data) {
     document.getElementById('minPulsos').innerText = data.minPulsos;
     document.getElementById('lpm').innerText = parseFloat(data.lpm).toFixed(2);
     document.getElementById('volumeTotal').innerText = parseFloat(data.volumeTotal).toFixed(2);
+
     const motorStateEl = document.getElementById('motorState');
     motorStateEl.innerText = data.motorOn ? lang['motor_on'] : lang['motor_off'];
     motorStateEl.className = data.motorOn ? 'value on' : 'value off';
+
     const pressureIndicator = document.getElementById('pressureIndicator');
     const pressureText = document.getElementById('pressureText');
     if (data.pressureState === 1) {
@@ -298,19 +484,23 @@ const updateUI = function(data) {
         pressureIndicator.classList.remove('on');
         pressureText.innerText = lang['pressure_status_off'];
     }
+
     const toggleBtn = document.getElementById('toggleModeBtn');
     const manualControls = document.getElementById('manualControls');
     const manualBtn = document.getElementById('manualControlBtn');
     if (data.isAuto) {
         toggleBtn.innerText = lang['btn_switch_manual'];
         manualControls.classList.add('hidden');
-    } else { 
+    } else {
         toggleBtn.innerText = lang['btn_switch_auto'];
         manualControls.classList.remove('hidden');
         manualBtn.innerText = data.motorOn ? lang['btn_turn_off_motor'] : lang['btn_turn_on_motor'];
         manualBtn.className = data.motorOn ? 'on' : 'off';
     }
-    document.querySelector('input[name="logicMode"][value="' + data.autoLogicMode + '"]').checked = true;
+
+    const logicRadio = document.querySelector('input[name="logicMode"][value="' + data.autoLogicMode + '"]');
+    if (logicRadio) logicRadio.checked = true;
+
     const statusEl = document.getElementById('systemStatus');
     if (data.statusKey && lang[data.statusKey]) {
         let statusText = lang[data.statusKey];
@@ -319,6 +509,7 @@ const updateUI = function(data) {
         }
         statusEl.innerText = statusText;
     }
+
     const toggleCooldownBtn = document.getElementById('toggleCooldownBtn');
     const cooldownSettings = document.getElementById('cooldownSettings');
     const cooldownTimeInput = document.getElementById('cooldownTimeInput');
@@ -332,12 +523,14 @@ const updateUI = function(data) {
         toggleCooldownBtn.className = 'off';
         cooldownSettings.classList.add('hidden');
     }
+
     if (data.offDelay !== undefined) {
         document.getElementById('offDelayInput').placeholder = `Atual: ${data.offDelay / 1000}s`;
     }
     if (data.protectionTime !== undefined) {
         document.getElementById('protectionTimeInput').placeholder = `Atual: ${data.protectionTime / 1000}s`;
     }
+
     const toggleProtectionBtn = document.getElementById('toggleProtectionBtn');
     const protectionSettings = document.getElementById('protectionSettings');
     if (data.protectionEnabled) {
@@ -349,9 +542,34 @@ const updateUI = function(data) {
         toggleProtectionBtn.className = 'off';
         protectionSettings.classList.add('hidden');
     }
+
+    // Atualiza status Wi-Fi em tempo real se o modal estiver aberto
+    if (!document.getElementById('wifiModal').classList.contains('hidden') && data.wifiConnected !== undefined) {
+        updateWifiModalStatus({
+            connected: data.wifiConnected,
+            ssid: data.wifiSsid,
+            ip: data.wifiIp,
+            rssi: data.wifiRssi,
+            apActive: data.apActive,
+            apSsid: data.apSsid,
+            apIp: data.apIp
+        });
+    }
 };
 
 const initChart = async () => {
+    const offlineMsg = document.getElementById('chartOfflineMsg');
+    const canvas = document.getElementById('consumptionChart');
+
+    if (typeof Chart === 'undefined') {
+        if (offlineMsg) offlineMsg.classList.remove('hidden');
+        if (canvas) canvas.classList.add('hidden');
+        return;
+    }
+
+    if (offlineMsg) offlineMsg.classList.add('hidden');
+    if (canvas) canvas.classList.remove('hidden');
+
     try {
         const response = await fetch('/history');
         if (!response.ok) return;
@@ -362,7 +580,7 @@ const initChart = async () => {
             });
         });
         const chartData = data.map(item => item.volume.toFixed(2));
-        const ctx = document.getElementById('consumptionChart').getContext('2d');
+        const ctx = canvas.getContext('2d');
         const isDark = document.body.classList.contains('dark-theme');
         const lang = translations[currentLanguage];
         if (consumptionChart) {

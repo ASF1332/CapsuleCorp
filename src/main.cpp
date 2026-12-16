@@ -1,11 +1,10 @@
 // =================================================================
-// --- VERSÃO COMPLETA E ESTÁVEL (LÓGICA DE REDE CORRIGIDA) ---
+// --- CAPSULECORP - FIRMWARE ESP32 (WI-FI RESILIENTE + AP FALLBACK) ---
 // =================================================================
 
 // --- 1. INCLUSÃO DE BIBLIOTECAS ---
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WiFiManager.h>
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
@@ -18,9 +17,9 @@
 
 // =================================================================
 // --- MODO DE DEBUG ---
-// Mude para 'false' para desativar as mensagens de debug no Serial
+// Mude para 'true' para ativar mensagens extras no Monitor Serial
 // =================================================================
-#define DEBUG_MODE false 
+#define DEBUG_MODE false
 
 #if DEBUG_MODE
   #define DEBUG_PRINTLN(x) Serial.println(x)
@@ -32,9 +31,10 @@
 
 // --- 2. DECLARAÇÃO DE VARIÁVEIS GLOBAIS ---
 DNSServer dnsServer;
-WiFiManager wm;
-volatile bool isPortalActive = false;
 Preferences preferences;
+Preferences wifiPrefs;
+
+// Controle da bomba / sensores
 volatile int contadorDePulsos = 0;
 bool isAutomaticMode = false;
 bool manualMotorState = false;
@@ -45,7 +45,6 @@ float litrosPorMinuto = 0.0;
 double volumeTotal = 0.0;
 unsigned long ultimoTempoVerificado = 0;
 unsigned long ultimoTempoSalvo = 0;
-unsigned long ultimoTempoWifi = 0;
 unsigned long ultimoTempoLog = 0;
 int autoLogicMode = 0;
 unsigned long tempoMotorLigado = 0;
@@ -56,21 +55,197 @@ bool isCooldownEnabled = true;
 unsigned long tempoDesligamentoAposFluxoZero = 5000;
 unsigned long tempoPrimeiroFluxoZero = 0;
 double ultimoVolumeLog = 0.0;
-IPAddress ipLoginFalhou;
-int contadorLoginFalhou = 0;
-unsigned long tempoBloqueio = 0;
 unsigned long tempoMaximoSemPressao = 15000;
-String securityAlertMessage = "";
-AsyncWebServer server(80);
-AsyncWebSocket ws("/ws");
-JsonDocument wsDoc;
 bool isProtectionEnabled = false;
 
-// --- 3. DEFINIÇÃO DAS FUNÇÕES ---
+// Gerenciamento de Wi-Fi (não-bloqueante)
+String savedWifiSsid = "";
+String savedWifiPass = "";
+bool staConnected = false;
+bool apActive = false;
+bool apManualOverride = false;
+bool otaInitialized = false;
+unsigned long wifiDisconnectedSince = 0;
+unsigned long wifiConnectedSince = 0;
+unsigned long lastReconnectAttempt = 0;
+
+// Comandos pendentes vindos da API HTTP (executados com segurança no loop)
+volatile bool pendingWifiSave = false;
+String pendingNewSsid = "";
+String pendingNewPass = "";
+volatile int pendingApAction = 0; // 0 = nenhum, 1 = ligar AP, 2 = desligar AP
+
+// Buffer para body JSON nas rotas POST assíncronas
+String wifiSaveBody = "";
+String wifiApBody = "";
+
+// Servidor Web e WebSocket
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
+
+// --- 3. INTERRUPÇÃO DO SENSOR DE FLUXO ---
 void IRAM_ATTR contaPulso() {
   contadorDePulsos++;
 }
 
+// --- 4. FUNÇÕES DE GERENCIAMENTO DE WI-FI E REDE ---
+void connectSTA() {
+  if (savedWifiSsid.length() > 0) {
+    Serial.printf("INFO: Conectando ao Wi-Fi salvo '%s'...\n", savedWifiSsid.c_str());
+    WiFi.begin(savedWifiSsid.c_str(), savedWifiPass.c_str());
+  } else {
+    // Fallback para credenciais já gravadas no NVS do ESP32 (ex: migração via OTA)
+    Serial.println("INFO: Tentando conectar ao Wi-Fi armazenado na memória NVS...");
+    WiFi.begin();
+  }
+}
+
+void startFallbackAP(bool manual) {
+  if (manual) {
+    apManualOverride = true;
+  }
+  if (apActive) {
+    return;
+  }
+
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(ap_ssid, ap_password);
+  delay(100);
+  dnsServer.start(53, "*", WiFi.softAPIP());
+  apActive = true;
+
+  Serial.println("----------------------------------------------------");
+  Serial.printf("INFO: Rede de emergência '%s' ATIVA.\n", ap_ssid);
+  Serial.print("      Acesse o painel em: http://");
+  Serial.println(WiFi.softAPIP());
+  Serial.println("----------------------------------------------------");
+}
+
+void stopFallbackAP() {
+  apManualOverride = false;
+  if (!apActive) {
+    return;
+  }
+
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  apActive = false;
+
+  Serial.println("INFO: Rede de emergência desativada (Wi-Fi local estável).");
+}
+
+void initNetworkServices() {
+  configTime(-3 * 3600, 0, "pool.ntp.org", "a.st1.ntp.br");
+
+  MDNS.end();
+  if (MDNS.begin(mdns_hostname)) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.printf("INFO: mDNS ativo em http://%s.local\n", mdns_hostname);
+  }
+
+  if (!otaInitialized) {
+    ArduinoOTA.setHostname(ota_hostname);
+    ArduinoOTA.setPassword(ota_password);
+    ArduinoOTA.onStart([]() {
+      Serial.println("INFO: Iniciando atualização OTA...");
+      esp_task_wdt_delete(NULL);
+    }).onEnd([]() {
+      Serial.println("INFO: Atualização OTA finalizada.");
+      esp_task_wdt_add(NULL);
+    }).onError([](ota_error_t error) {
+      Serial.printf("ERRO: Falha na atualização OTA (código %u).\n", error);
+      esp_task_wdt_add(NULL);
+    });
+    ArduinoOTA.begin();
+    otaInitialized = true;
+    Serial.println("INFO: Receptor OTA pronto!");
+  }
+}
+
+void handleWiFi() {
+  // 1. Aplica novas credenciais salvas via interface web
+  if (pendingWifiSave) {
+    pendingWifiSave = false;
+    savedWifiSsid = pendingNewSsid;
+    savedWifiPass = pendingNewPass;
+
+    wifiPrefs.putString("ssid", savedWifiSsid);
+    wifiPrefs.putString("pass", savedWifiPass);
+
+    apManualOverride = false;
+    staConnected = false;
+    wifiDisconnectedSince = millis();
+    lastReconnectAttempt = millis();
+
+    WiFi.disconnect(false, false);
+    connectSTA();
+  }
+
+  // 2. Aplica alternância manual do AP solicitada pelo painel
+  if (pendingApAction == 1) {
+    pendingApAction = 0;
+    startFallbackAP(true);
+  } else if (pendingApAction == 2) {
+    pendingApAction = 0;
+    if (staConnected) {
+      stopFallbackAP();
+    } else {
+      apManualOverride = false;
+    }
+  }
+
+  // 3. Monitora estado atual da conexão STA
+  bool connectedNow = (WiFi.status() == WL_CONNECTED);
+
+  if (connectedNow && !staConnected) {
+    staConnected = true;
+    wifiDisconnectedSince = 0;
+    wifiConnectedSince = millis();
+
+    // Se o usuário ainda não salvou via painel, guarda o SSID atual para exibição
+    if (savedWifiSsid.length() == 0 && WiFi.SSID().length() > 0) {
+      savedWifiSsid = WiFi.SSID();
+    }
+
+    Serial.println("----------------------------------------------------");
+    Serial.printf("INFO: Conectado ao Wi-Fi '%s'\n", WiFi.SSID().c_str());
+    Serial.print("      IP local: http://");
+    Serial.println(WiFi.localIP());
+    Serial.println("----------------------------------------------------");
+
+    initNetworkServices();
+  } else if (!connectedNow && staConnected) {
+    staConnected = false;
+    wifiDisconnectedSince = millis();
+    lastReconnectAttempt = millis();
+    Serial.println("AVISO: Conexão Wi-Fi perdida. Monitorando para reconexão e AP de emergência...");
+  }
+
+  // 4. Sem Wi-Fi local: ativa AP de emergência após apFallbackDelayMs e tenta reconectar
+  if (!staConnected) {
+    if (!apActive && wifiDisconnectedSince > 0 && (millis() - wifiDisconnectedSince >= apFallbackDelayMs)) {
+      startFallbackAP(false);
+    }
+
+    bool scanRunning = (WiFi.scanComplete() == WIFI_SCAN_RUNNING);
+    bool apHasClients = (apActive && WiFi.softAPgetStationNum() > 0);
+
+    // Só tenta reconectar em segundo plano se não houver cliente usando o AP agora
+    // (evita derrubar o celular conectado ao CapsuleCorp-AP por troca de canal)
+    if (!scanRunning && !apHasClients && (millis() - lastReconnectAttempt >= wifiReconnectIntervalMs)) {
+      lastReconnectAttempt = millis();
+      connectSTA();
+    }
+  } else {
+    // 5. Wi-Fi voltou e está estável: desliga AP automático se não houver clientes conectados
+    if (apActive && !apManualOverride && WiFi.softAPgetStationNum() == 0 && (millis() - wifiConnectedSince >= apShutdownGraceMs)) {
+      stopFallbackAP();
+    }
+  }
+}
+
+// --- 5. HISTÓRICO E WEBSOCKET ---
 void salvarHistorico() {
   double consumoHora = volumeTotal - ultimoVolumeLog;
   ultimoVolumeLog = volumeTotal;
@@ -108,7 +283,11 @@ void salvarHistorico() {
 }
 
 void notifyClients() {
-  wsDoc.clear();
+  if (ws.count() == 0) {
+    return;
+  }
+
+  JsonDocument wsDoc;
   wsDoc["isAuto"] = isAutomaticMode;
   wsDoc["motorOn"] = motorLigado;
   wsDoc["pulsos"] = pulsosAtuais;
@@ -122,21 +301,36 @@ void notifyClients() {
   wsDoc["offDelay"] = tempoDesligamentoAposFluxoZero;
   wsDoc["protectionTime"] = tempoMaximoSemPressao;
   wsDoc["protectionEnabled"] = isProtectionEnabled;
-  
+
+  // Telemetria de rede
+  wsDoc["wifiConnected"] = staConnected;
+  wsDoc["wifiSsid"] = staConnected ? WiFi.SSID() : "";
+  wsDoc["wifiIp"] = staConnected ? WiFi.localIP().toString() : "";
+  wsDoc["wifiRssi"] = staConnected ? WiFi.RSSI() : 0;
+  wsDoc["apActive"] = apActive;
+  wsDoc["apSsid"] = ap_ssid;
+  wsDoc["apIp"] = apActive ? WiFi.softAPIP().toString() : "";
+
   String statusKey = "status_unknown";
   int statusValue = 0;
   if (motorLigado) {
     if (autoLogicMode == 0 && pulsosAtuais == 0 && tempoPrimeiroFluxoZero > 0) {
-        statusKey = "status_shutdown_noflow";
-        statusValue = (tempoDesligamentoAposFluxoZero - (millis() - tempoPrimeiroFluxoZero)) / 1000;
+      unsigned long elapsed = millis() - tempoPrimeiroFluxoZero;
+      statusKey = "status_shutdown_noflow";
+      statusValue = (elapsed < tempoDesligamentoAposFluxoZero)
+        ? (int)((tempoDesligamentoAposFluxoZero - elapsed) / 1000)
+        : 0;
     } else if (autoLogicMode != 1 && !pressaoAtingida && (millis() - tempoMotorLigado < tempoMaximoSemPressao)) {
       statusKey = "status_pressurizing";
     } else {
       statusKey = "status_pump_on";
     }
   } else if (emCooldown && isCooldownEnabled) {
+    unsigned long elapsed = millis() - tempoMotorDesligado;
     statusKey = "status_cooldown";
-    statusValue = (cooldownDuration - (millis() - tempoMotorDesligado)) / 1000;
+    statusValue = (elapsed < cooldownDuration)
+      ? (int)((cooldownDuration - elapsed) / 1000)
+      : 0;
   } else if (!isAutomaticMode) {
     statusKey = "status_ready_manual";
   } else {
@@ -149,11 +343,6 @@ void notifyClients() {
   wsDoc["statusKey"] = statusKey;
   wsDoc["statusValue"] = statusValue;
 
-  if (securityAlertMessage.length() > 0) {
-    wsDoc["securityAlert"] = securityAlertMessage;
-    securityAlertMessage = "";
-  }
-
   String output;
   serializeJson(wsDoc, output);
   ws.textAll(output);
@@ -162,7 +351,7 @@ void notifyClients() {
 void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
   if (type == WS_EVT_CONNECT) {
     Serial.println("INFO: Cliente WebSocket conectado.");
-    
+
     JsonDocument doc;
     doc["event"] = "reconnected";
     String output;
@@ -170,96 +359,276 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
     client->text(output);
 
     notifyClients();
-    
   } else if (type == WS_EVT_DISCONNECT) {
     Serial.println("INFO: Cliente WebSocket desconectado.");
   } else if (type == WS_EVT_DATA) {
-    JsonDocument doc; // <<-- AQUI ESTÁ A CRIAÇÃO DO 'doc'
-    DeserializationError error = deserializeJson(doc, (char*)data);
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (!(info->final && info->index == 0 && info->len == len && info->opcode == WS_TEXT)) {
+      return;
+    }
+
+    JsonDocument doc;
+    DeserializationError error = deserializeJson(doc, data, len);
     if (error) {
       Serial.println("ERRO: Falha ao deserializar JSON do WebSocket.");
       return;
     }
-    
-    // TODA A SUA LÓGICA DE COMANDOS VEM AQUI DENTRO
+
     const char* action = doc["action"];
+    if (!action) {
+      return;
+    }
 
     if (strcmp(action, "toggleMode") == 0) {
       isAutomaticMode = !isAutomaticMode;
-      // Se acabou de mudar PARA o modo manual, garante que o motor comece desligado.
+      preferences.putBool("isAuto", isAutomaticMode);
+      // Ao entrar no modo manual, garante que o motor comece desligado por segurança.
       if (!isAutomaticMode) {
         manualMotorState = false;
       }
-    }
-    else if (strcmp(action, "manualControl") == 0) {
+    } else if (strcmp(action, "manualControl") == 0) {
       if (!isAutomaticMode) {
         manualMotorState = !manualMotorState;
       }
-    }
-    else if (strcmp(action, "setThreshold") == 0) {
+    } else if (strcmp(action, "setThreshold") == 0) {
       minPulsosParaLigar = doc["value"];
       preferences.putUInt("minPulsos", minPulsosParaLigar);
-    }
-    else if (strcmp(action, "resetTotal") == 0) {
+    } else if (strcmp(action, "resetTotal") == 0) {
       volumeTotal = 0.0;
       preferences.putDouble("volumeTotal", volumeTotal);
-    }
-    else if (strcmp(action, "setLogicMode") == 0) {
+    } else if (strcmp(action, "setLogicMode") == 0) {
       autoLogicMode = doc["value"];
       preferences.putInt("autoLogic", autoLogicMode);
-    }
-    else if (strcmp(action, "toggleCooldown") == 0) {
+    } else if (strcmp(action, "toggleCooldown") == 0) {
       isCooldownEnabled = !isCooldownEnabled;
       preferences.putBool("cooldownOn", isCooldownEnabled);
-    }
-    else if (strcmp(action, "setCooldownTime") == 0) {
+    } else if (strcmp(action, "setCooldownTime") == 0) {
       cooldownDuration = doc["value"].as<unsigned long>() * 1000;
       preferences.putULong("cooldownTime", cooldownDuration);
-    }
-    else if (strcmp(action, "setOffDelay") == 0) {
+    } else if (strcmp(action, "setOffDelay") == 0) {
       tempoDesligamentoAposFluxoZero = doc["value"].as<unsigned long>() * 1000;
       preferences.putULong("offDelay", tempoDesligamentoAposFluxoZero);
-    }
-    else if (strcmp(action, "resetHistory") == 0) {
+    } else if (strcmp(action, "resetHistory") == 0) {
       if (File file = LittleFS.open("/history.json", "w")) {
         file.print("[]");
         file.close();
         Serial.println("INFO: Histórico de consumo foi zerado.");
       }
-    }
-    else if (strcmp(action, "startConfigPortal") == 0) {
-      preferences.putBool("startPortal", true);
-      Serial.println("AÇÃO: Pedido para iniciar portal recebido. Reiniciando em modo de configuração...");
-      delay(500);
-      ESP.restart();
-    }
-    else if (strcmp(action, "setProtectionTime") == 0) {
+    } else if (strcmp(action, "setProtectionTime") == 0) {
       tempoMaximoSemPressao = doc["value"].as<unsigned long>() * 1000;
       preferences.putULong("protTime", tempoMaximoSemPressao);
-    }
-    else if (strcmp(action, "toggleProtection") == 0) {
+    } else if (strcmp(action, "toggleProtection") == 0) {
       isProtectionEnabled = !isProtectionEnabled;
       preferences.putBool("protOn", isProtectionEnabled);
     }
-    
+
     notifyClients();
   }
 }
 
-// --- 4. FUNÇÃO SETUP ---
+// --- 6. ROTAS DA API WI-FI E CAPTIVE PORTAL ---
+void setupWebRoutes() {
+  // Painel principal (acesso direto, sem login/senha)
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(LittleFS, "/index.html", "text/html");
+  });
+  server.on("/style.css", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(LittleFS, "/style.css", "text/css");
+  });
+  server.on("/script.js", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(LittleFS, "/script.js", "text/javascript");
+  });
+  server.on("/history", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(LittleFS, "/history.json", "application/json");
+  });
+  server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(204);
+  });
+
+  // Status atual do Wi-Fi e AP
+  server.on("/api/wifi/status", HTTP_GET, [](AsyncWebServerRequest *request) {
+    JsonDocument doc;
+    doc["connected"] = staConnected;
+    doc["ssid"] = staConnected ? WiFi.SSID() : "";
+    doc["ip"] = staConnected ? WiFi.localIP().toString() : "";
+    doc["rssi"] = staConnected ? WiFi.RSSI() : 0;
+    doc["apActive"] = apActive;
+    doc["apManual"] = apManualOverride;
+    doc["apSsid"] = ap_ssid;
+    doc["apIp"] = apActive ? WiFi.softAPIP().toString() : "";
+    doc["apClients"] = apActive ? WiFi.softAPgetStationNum() : 0;
+    doc["savedSsid"] = savedWifiSsid;
+
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
+  });
+
+  // Scan assíncrono de redes Wi-Fi próximas
+  server.on("/api/wifi/scan", HTTP_GET, [](AsyncWebServerRequest *request) {
+    JsonDocument doc;
+    int n = WiFi.scanComplete();
+
+    if (n == WIFI_SCAN_FAILED) {
+      // Garante que o rádio STA esteja habilitado para escanear
+      if (WiFi.getMode() == WIFI_AP) {
+        WiFi.mode(WIFI_AP_STA);
+      }
+      WiFi.scanNetworks(true, false);
+      doc["status"] = "scanning";
+      doc["networks"].to<JsonArray>();
+    } else if (n == WIFI_SCAN_RUNNING) {
+      doc["status"] = "scanning";
+      doc["networks"].to<JsonArray>();
+    } else {
+      doc["status"] = "done";
+      JsonArray networks = doc["networks"].to<JsonArray>();
+
+      // Ordena índices por sinal (RSSI) decrescente
+      int indices[32];
+      int count = (n > 32) ? 32 : n;
+      for (int i = 0; i < count; i++) indices[i] = i;
+      for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+          if (WiFi.RSSI(indices[j]) > WiFi.RSSI(indices[i])) {
+            int tmp = indices[i];
+            indices[i] = indices[j];
+            indices[j] = tmp;
+          }
+        }
+      }
+
+      // Deduplica SSIDs repetidos mantendo o sinal mais forte
+      for (int i = 0; i < count; i++) {
+        String ssid = WiFi.SSID(indices[i]);
+        if (ssid.length() == 0) continue;
+
+        bool duplicate = false;
+        for (JsonObject existing : networks) {
+          if (ssid == existing["ssid"].as<const char*>()) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (duplicate) continue;
+
+        JsonObject net = networks.add<JsonObject>();
+        net["ssid"] = ssid;
+        net["rssi"] = WiFi.RSSI(indices[i]);
+        net["secure"] = (WiFi.encryptionType(indices[i]) != WIFI_AUTH_OPEN);
+      }
+
+      WiFi.scanDelete();
+    }
+
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
+  });
+
+  // Salvar novas credenciais Wi-Fi e conectar
+  server.on(
+    "/api/wifi/save",
+    HTTP_POST,
+    [](AsyncWebServerRequest *request) {
+      JsonDocument doc;
+      DeserializationError err = deserializeJson(doc, wifiSaveBody);
+      wifiSaveBody = "";
+
+      if (err || !doc["ssid"].is<const char*>()) {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"SSID inválido\"}");
+        return;
+      }
+
+      String ssid = doc["ssid"].as<String>();
+      String pass = doc["password"].is<const char*>() ? doc["password"].as<String>() : "";
+      ssid.trim();
+
+      if (ssid.length() == 0) {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"Informe o nome da rede\"}");
+        return;
+      }
+
+      pendingNewSsid = ssid;
+      pendingNewPass = pass;
+      pendingWifiSave = true;
+
+      request->send(200, "application/json", "{\"ok\":true,\"message\":\"Credenciais salvas. Conectando...\"}");
+    },
+    NULL,
+    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+      if (index == 0) wifiSaveBody = "";
+      wifiSaveBody.concat((const char*)data, len);
+    }
+  );
+
+  // Ligar ou desligar o AP de emergência manualmente pelo painel
+  server.on(
+    "/api/wifi/ap",
+    HTTP_POST,
+    [](AsyncWebServerRequest *request) {
+      JsonDocument doc;
+      DeserializationError err = deserializeJson(doc, wifiApBody);
+      wifiApBody = "";
+
+      if (err || !doc["enable"].is<bool>()) {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"Parâmetro inválido\"}");
+        return;
+      }
+
+      bool enable = doc["enable"].as<bool>();
+      if (!enable && !staConnected) {
+        request->send(409, "application/json", "{\"ok\":false,\"error\":\"Não é possível desligar o AP sem Wi-Fi local conectado\"}");
+        return;
+      }
+
+      pendingApAction = enable ? 1 : 2;
+      request->send(200, "application/json", "{\"ok\":true}");
+    },
+    NULL,
+    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+      if (index == 0) wifiApBody = "";
+      wifiApBody.concat((const char*)data, len);
+    }
+  );
+
+  // Captive Portal: redireciona checagens de conectividade de celulares para o painel no AP
+  auto captiveRedirect = [](AsyncWebServerRequest *request) {
+    if (apActive) {
+      request->redirect("http://" + WiFi.softAPIP().toString() + "/");
+    } else {
+      request->send(204);
+    }
+  };
+  server.on("/generate_204", HTTP_GET, captiveRedirect);
+  server.on("/hotspot-detect.html", HTTP_GET, captiveRedirect);
+  server.on("/fwlink", HTTP_GET, captiveRedirect);
+  server.on("/connecttest.txt", HTTP_GET, captiveRedirect);
+  server.on("/ncsi.txt", HTTP_GET, captiveRedirect);
+
+  server.onNotFound([](AsyncWebServerRequest *request) {
+    if (apActive) {
+      request->redirect("http://" + WiFi.softAPIP().toString() + "/");
+    } else {
+      request->send(404, "text/plain", "Not Found");
+    }
+  });
+}
+
+// --- 7. FUNÇÃO SETUP ---
 void setup() {
   Serial.begin(115200);
-  Serial.println("\n\nINFO: Sistema IoT-ASF iniciando...");
+  Serial.println("\n\nINFO: Sistema CapsuleCorp iniciando...");
 
-  DEBUG_PRINTLN("Tentando inicializar o LittleFS...");
-  if(!LittleFS.begin(true)){
-    Serial.println("ERRO FATAL: Falha ao montar o sistema de arquivos LittleFS. O sistema será paralisado.");
-    while(1); // Trava o microcontrolador aqui para vermos o erro claramente.
-    return;
+  if (!LittleFS.begin(true)) {
+    Serial.println("ERRO FATAL: Falha ao montar o sistema de arquivos LittleFS.");
+    while (1) { delay(1000); }
   }
   DEBUG_PRINTLN("LittleFS inicializado com sucesso.");
 
+  // Carrega configurações da bomba (incluindo último modo Automático/Manual)
   preferences.begin("bomba_app", false);
+  isAutomaticMode = preferences.getBool("isAuto", false);
   minPulsosParaLigar = preferences.getUInt("minPulsos", 5);
   volumeTotal = preferences.getDouble("volumeTotal", 0.0);
   autoLogicMode = preferences.getInt("autoLogic", 0);
@@ -269,8 +638,14 @@ void setup() {
   ultimoVolumeLog = preferences.getDouble("lastVolLog", volumeTotal);
   tempoMaximoSemPressao = preferences.getULong("protTime", 15000);
   isProtectionEnabled = preferences.getBool("protOn", false);
+
+  // Carrega credenciais Wi-Fi salvas
+  wifiPrefs.begin("wifi_cfg", false);
+  savedWifiSsid = wifiPrefs.getString("ssid", "");
+  savedWifiPass = wifiPrefs.getString("pass", "");
   DEBUG_PRINTLN("Preferências carregadas.");
 
+  // Configura pinos e interrupção antes da rede (segurança da bomba)
   pinMode(pinoTriac, OUTPUT);
   digitalWrite(pinoTriac, LOW);
   pinMode(pinoSensorFluxo, INPUT_PULLUP);
@@ -278,147 +653,89 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(pinoSensorFluxo), contaPulso, FALLING);
   DEBUG_PRINTLN("Pinos e interrupções configurados.");
 
-  // --- LÓGICA DE CONEXÃO FINAL E ROBUSTA ---
+  // --- CONEXÃO WI-FI RESILIENTE ---
+  WiFi.persistent(true);
+  WiFi.setHostname(ota_hostname);
+  WiFi.setAutoReconnect(true);
+  WiFi.mode(WIFI_STA);
+  connectSTA();
 
-  // 1. INICIA O PONTO DE ACESSO (AP) PRIMEIRO E SEMPRE (PLANO B)
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP("IoT-ASF-Painel", "KaKaroto133200-");
-  dnsServer.start(53, "*", WiFi.softAPIP());
-  Serial.println("----------------------------------------------------");
-  Serial.println("INFO: Ponto de Acesso de segurança 'IoT-ASF-Painel' ATIVO.");
-  Serial.print("      IP Fixo (Plano B): http://");
-  Serial.println(WiFi.softAPIP());
-  Serial.println("----------------------------------------------------");
-  DEBUG_PRINTLN("Modo AP configurado.");
-
-  // 2. AGORA, TENTA CONECTAR À REDE LOCAL (PLANO A)
-  bool forcePortal = preferences.getBool("startPortal", false);
-
-  if (forcePortal) {
-    Serial.println("INFO: Flag de portal encontrada. Iniciando configuração da rede local...");
-    preferences.putBool("startPortal", false); 
-    if (wm.startConfigPortal("Configurar-IoT-ASF", "KaKaroto133200-")) {
-        // Se a configuração foi bem-sucedida, reinicia para garantir um estado limpo.
-        Serial.println("INFO: Rede configurada com sucesso! Reiniciando o dispositivo...");
-        delay(1000);
-        ESP.restart();
-    } else {
-        Serial.println("AVISO: Portal esgotou o tempo. Reiniciando...");
-        delay(1000);
-        ESP.restart();
-    }
-  } else {
-    // Tenta se conectar silenciosamente com as credenciais salvas
-    wm.setConfigPortalTimeout(60); // Define um timeout para não bloquear para sempre
-    if(!wm.autoConnect()) {
-       Serial.println("AVISO: Não foi possível conectar automaticamente. O dispositivo está apenas em modo Ponto de Acesso.");
-    }
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - startAttempt < wifiBootTimeoutMs)) {
+    delay(250);
   }
-  DEBUG_PRINTLN("Gerenciador de Wi-Fi concluído.");
 
-  // 3. REPORTA O STATUS FINAL DA CONEXÃO LOCAL
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("INFO: Conexão à rede local ATIVA.");
-    Serial.print("      Acesse pelo IP da sua rede (Plano A): http://");
+    staConnected = true;
+    wifiConnectedSince = millis();
+    if (savedWifiSsid.length() == 0 && WiFi.SSID().length() > 0) {
+      savedWifiSsid = WiFi.SSID();
+    }
+    Serial.println("----------------------------------------------------");
+    Serial.printf("INFO: Conectado ao Wi-Fi '%s'\n", WiFi.SSID().c_str());
+    Serial.print("      IP local: http://");
     Serial.println(WiFi.localIP());
     Serial.println("----------------------------------------------------");
+    initNetworkServices();
   } else {
-    Serial.println("AVISO: Conexão à rede local INATIVA.");
-    Serial.println("----------------------------------------------------");
+    staConnected = false;
+    wifiDisconnectedSince = millis();
+    lastReconnectAttempt = millis();
+    Serial.println("AVISO: Wi-Fi local indisponível no boot. Ativando rede de emergência...");
+    startFallbackAP(false);
   }
 
-  // --- INICIALIZAÇÃO DE TODOS OS OUTROS SERVIÇOS ---
-  configTime(-3 * 3600, 0, "pool.ntp.org");
-  ArduinoOTA.setHostname(ota_hostname);
-  ArduinoOTA.setPassword(ota_password);
-  ArduinoOTA.onStart([]() { Serial.println("INFO: Iniciando atualização OTA..."); esp_task_wdt_delete(NULL); })
-            .onEnd([]() { Serial.println("INFO: Atualização OTA finalizada."); esp_task_wdt_add(NULL); })
-            .onError([](ota_error_t error) { Serial.println("ERRO: Falha na atualização OTA."); esp_task_wdt_add(NULL); });
-  ArduinoOTA.begin();
-  Serial.println("INFO: Receptor OTA pronto!");
-
+  // Configura WebSocket e rotas HTTP
   ws.onEvent(onWsEvent);
   server.addHandler(&ws);
-  DEBUG_PRINTLN("WebSocket configurado.");
-
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (request->client()->remoteIP() == ipLoginFalhou && millis() < tempoBloqueio) {
-      request->send(401, "text/plain", "Muitas tentativas de login falharam. Aguarde 5 minutos.");
-      return;
-    }
-    if(!request->authenticate(http_user, http_pass)) {
-      if (request->client()->remoteIP() == ipLoginFalhou) {
-        contadorLoginFalhou++;
-      } else {
-        ipLoginFalhou = request->client()->remoteIP();
-        contadorLoginFalhou = 1;
-      }
-      if (contadorLoginFalhou >= maxTentativas) {
-        tempoBloqueio = millis() + tempoDeBloqueioMs;
-        Serial.println("ALERTA: IP " + ipLoginFalhou.toString() + " bloqueado por 5 minutos.");
-      }
-      return request->requestAuthentication();
-    }
-    if (request->client()->remoteIP() == ipLoginFalhou) {
-        contadorLoginFalhou = 0;
-        tempoBloqueio = 0;
-    }
-    request->send(LittleFS, "/index.html", "text/html");
-  });
-
-  server.on("/style.css", HTTP_GET, [](AsyncWebServerRequest *request){ request->send(LittleFS, "/style.css", "text/css"); });
-  server.on("/script.js", HTTP_GET, [](AsyncWebServerRequest *request){ request->send(LittleFS, "/script.js", "text/javascript"); });
-  server.on("/history", HTTP_GET, [](AsyncWebServerRequest *request){ request->send(LittleFS, "/history.json", "application/json"); });
-  server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *request){ request->send(204); });
-  DEBUG_PRINTLN("Rotas do servidor web configuradas.");
+  setupWebRoutes();
 
   esp_task_wdt_init(15, true);
   esp_task_wdt_add(NULL);
-  Serial.println("INFO: Watchdog Timer de seguranca ativado.");
+  Serial.println("INFO: Watchdog Timer de segurança ativado.");
 
-  DEBUG_PRINTLN("Tentando iniciar o servidor web...");
   server.begin();
-  Serial.println("INFO: Servidor Web iniciado. O sistema está pronto!");
+  Serial.println("INFO: Servidor Web iniciado. Sistema CapsuleCorp pronto!");
 }
 
-// --- 5. FUNÇÃO LOOP ---// 
+// --- 8. FUNÇÃO LOOP ---
 void loop() {
-  // Mova o reset do Watchdog para o início do loop.
-  // Isso garante que ele seja "alimentado" imediatamente,
-  // evitando resets se outras funções demorarem para executar.
   esp_task_wdt_reset();
 
-  if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
+  if (apActive) {
     dnsServer.processNextRequest();
   }
 
-  ArduinoOTA.handle();
+  handleWiFi();
+
+  if (otaInitialized) {
+    ArduinoOTA.handle();
+  }
+
   ws.cleanupClients();
 
-  // A lógica de reconexão automática foi removida daqui, pois o WiFiManager já lida com isso.
-  // Manter uma verificação simples é opcional, mas pode causar conflitos.
-  // O modo AP+STA é a principal forma de recuperação.
-
   if (millis() - ultimoTempoVerificado >= intervaloDeVerificacao) {
-    noInterrupts(); pulsosAtuais = contadorDePulsos; contadorDePulsos = 0; interrupts();
-    
+    noInterrupts();
+    pulsosAtuais = contadorDePulsos;
+    contadorDePulsos = 0;
+    interrupts();
+
     if (isCooldownEnabled && emCooldown && (millis() - tempoMotorDesligado > cooldownDuration)) {
       emCooldown = false;
       Serial.println("INFO: Cooldown do motor finalizado.");
     }
-    
+
     pressaoAtingida = (digitalRead(pinoPressostato) == HIGH);
     litrosPorMinuto = ((float)pulsosAtuais / pulsosPorLitro) * 60.0;
     volumeTotal += (float)pulsosAtuais / pulsosPorLitro;
-    
+
     bool estadoDesejadoDoMotor = motorLigado;
     if (isAutomaticMode) {
       switch (autoLogicMode) {
         case 0:
           if (!motorLigado && !pressaoAtingida && !emCooldown) {
             estadoDesejadoDoMotor = true;
-          }
-          else if (motorLigado) {
+          } else if (motorLigado) {
             if (pulsosAtuais == 0) {
               if (tempoPrimeiroFluxoZero == 0) {
                 tempoPrimeiroFluxoZero = millis();
@@ -433,25 +750,30 @@ void loop() {
           break;
 
         case 1:
-          if (!motorLigado && (pulsosAtuais >= minPulsosParaLigar) && !emCooldown) { estadoDesejadoDoMotor = true; }
-          else if (motorLigado && (pulsosAtuais == 0)) { estadoDesejadoDoMotor = false; }
+          if (!motorLigado && (pulsosAtuais >= minPulsosParaLigar) && !emCooldown) {
+            estadoDesejadoDoMotor = true;
+          } else if (motorLigado && (pulsosAtuais == 0)) {
+            estadoDesejadoDoMotor = false;
+          }
           break;
 
         case 2:
-          if (!pressaoAtingida && !motorLigado && !emCooldown) { estadoDesejadoDoMotor = true; }
-          else if (pressaoAtingida && motorLigado) { estadoDesejadoDoMotor = false; }
+          if (!pressaoAtingida && !motorLigado && !emCooldown) {
+            estadoDesejadoDoMotor = true;
+          } else if (pressaoAtingida && motorLigado) {
+            estadoDesejadoDoMotor = false;
+          }
           break;
       }
-      
-      if ( isProtectionEnabled && (autoLogicMode == 0 || autoLogicMode == 2) && motorLigado && !pressaoAtingida && (millis() - tempoMotorLigado > tempoMaximoSemPressao)) {
+
+      if (isProtectionEnabled && (autoLogicMode == 0 || autoLogicMode == 2) && motorLigado && !pressaoAtingida && (millis() - tempoMotorLigado > tempoMaximoSemPressao)) {
         estadoDesejadoDoMotor = false;
         Serial.println("ALERTA: Desligando por falta de pressão (proteção).");
       }
-
     } else {
       estadoDesejadoDoMotor = manualMotorState;
     }
-    
+
     if (estadoDesejadoDoMotor != motorLigado) {
       motorLigado = estadoDesejadoDoMotor;
       digitalWrite(pinoTriac, motorLigado);
@@ -461,12 +783,17 @@ void loop() {
         Serial.println("AÇÃO: Motor LIGADO.");
       } else {
         tempoMotorDesligado = millis();
-        if (isCooldownEnabled) { emCooldown = true; Serial.println("AÇÃO: Motor DESLIGADO. Cooldown iniciado."); }
-        else { emCooldown = false; Serial.println("AÇÃO: Motor DESLIGADO. (Cooldown desabilitado)"); }
+        if (isCooldownEnabled) {
+          emCooldown = true;
+          Serial.println("AÇÃO: Motor DESLIGADO. Cooldown iniciado.");
+        } else {
+          emCooldown = false;
+          Serial.println("AÇÃO: Motor DESLIGADO. (Cooldown desabilitado)");
+        }
       }
     }
-    notifyClients();
 
+    notifyClients();
     ultimoTempoVerificado = millis();
   }
 
@@ -474,7 +801,7 @@ void loop() {
     preferences.putDouble("volumeTotal", volumeTotal);
     ultimoTempoSalvo = millis();
   }
-  
+
   if (millis() - ultimoTempoLog >= intervaloDeLog) {
     salvarHistorico();
     ultimoTempoLog = millis();
