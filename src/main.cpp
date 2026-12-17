@@ -75,6 +75,12 @@ String pendingNewSsid = "";
 String pendingNewPass = "";
 volatile int pendingApAction = 0; // 0 = nenhum, 1 = ligar AP, 2 = desligar AP
 
+// Segurança de login HTTP
+IPAddress ipLoginFalhou;
+int contadorLoginFalhou = 0;
+unsigned long tempoBloqueioInicio = 0;
+bool loginBloqueado = false;
+
 // Buffer para body JSON nas rotas POST assíncronas
 String wifiSaveBody = "";
 String wifiApBody = "";
@@ -427,9 +433,49 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
 }
 
 // --- 6. ROTAS DA API WI-FI E CAPTIVE PORTAL ---
+bool checkHttpAuth(AsyncWebServerRequest *request) {
+  IPAddress clientIp = request->client()->remoteIP();
+
+  if (loginBloqueado && clientIp == ipLoginFalhou) {
+    if (millis() - tempoBloqueioInicio < tempoDeBloqueioMs) {
+      request->send(401, "text/plain", "Muitas tentativas de login falharam. Aguarde 5 minutos.");
+      return false;
+    } else {
+      loginBloqueado = false;
+      contadorLoginFalhou = 0;
+    }
+  }
+
+  if (!request->authenticate(http_user, http_pass)) {
+    if (clientIp == ipLoginFalhou) {
+      contadorLoginFalhou++;
+    } else {
+      ipLoginFalhou = clientIp;
+      contadorLoginFalhou = 1;
+      loginBloqueado = false;
+    }
+
+    if (contadorLoginFalhou >= maxTentativas) {
+      loginBloqueado = true;
+      tempoBloqueioInicio = millis();
+      Serial.println("ALERTA: IP " + ipLoginFalhou.toString() + " bloqueado por 5 minutos.");
+    }
+
+    request->requestAuthentication("CapsuleCorp");
+    return false;
+  }
+
+  if (clientIp == ipLoginFalhou) {
+    contadorLoginFalhou = 0;
+    loginBloqueado = false;
+  }
+  return true;
+}
+
 void setupWebRoutes() {
-  // Painel principal (acesso direto, sem login/senha)
+  // Painel principal (protegido por login e senha)
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!checkHttpAuth(request)) return;
     request->send(LittleFS, "/index.html", "text/html");
   });
   server.on("/style.css", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -439,6 +485,7 @@ void setupWebRoutes() {
     request->send(LittleFS, "/script.js", "text/javascript");
   });
   server.on("/history", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!checkHttpAuth(request)) return;
     request->send(LittleFS, "/history.json", "application/json");
   });
   server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -447,6 +494,7 @@ void setupWebRoutes() {
 
   // Status atual do Wi-Fi e AP
   server.on("/api/wifi/status", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!checkHttpAuth(request)) return;
     JsonDocument doc;
     doc["connected"] = staConnected;
     doc["ssid"] = staConnected ? WiFi.SSID() : "";
@@ -466,6 +514,7 @@ void setupWebRoutes() {
 
   // Scan assíncrono de redes Wi-Fi próximas
   server.on("/api/wifi/scan", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!checkHttpAuth(request)) return;
     JsonDocument doc;
     int n = WiFi.scanComplete();
 
@@ -531,6 +580,7 @@ void setupWebRoutes() {
     "/api/wifi/save",
     HTTP_POST,
     [](AsyncWebServerRequest *request) {
+      if (!checkHttpAuth(request)) return;
       JsonDocument doc;
       DeserializationError err = deserializeJson(doc, wifiSaveBody);
       wifiSaveBody = "";
@@ -567,6 +617,7 @@ void setupWebRoutes() {
     "/api/wifi/ap",
     HTTP_POST,
     [](AsyncWebServerRequest *request) {
+      if (!checkHttpAuth(request)) return;
       JsonDocument doc;
       DeserializationError err = deserializeJson(doc, wifiApBody);
       wifiApBody = "";
